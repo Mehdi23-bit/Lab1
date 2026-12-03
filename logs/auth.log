@@ -1,0 +1,7 @@
+2026-12-03 17:28:36 event=login_failed user="mehdi" src_ip=127.0.0.1 user_agent="Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:159.0) Gecko/20100101 Firefox/159.0"
+2026-12-03 17:31:04 event=login_failed user="mehdi" src_ip=127.0.0.1 user_agent="Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:159.0) Gecko/20100101 Firefox/159.0"
+2026-12-03 17:31:29 event=login_failed user="mehdi" src_ip=127.0.0.1 user_agent="Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:159.0) Gecko/20100101 Firefox/159.0"
+2026-12-03 17:31:57 event=login_success user="admin" src_ip=127.0.0.1 user_agent="Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:159.0) Gecko/20100101 Firefox/159.0"
+2026-12-03 19:08:48 event=login_failed user="mahdi" src_ip=127.0.0.1 user_agent="Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:159.0) Gecko/20100101 Firefox/159.0"
+2026-12-03 19:08:57 event=login_success user="admin" src_ip=127.0.0.1 user_agent="Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:159.0) Gecko/20100101 Firefox/159.0"
+2026-12-03 19:09:14 event=login_success user="admin" src_ip=127.0.0.1 user_agent="Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:159.0) Gecko/20100101 Firefox/159.0"
