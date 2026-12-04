@@ -3,15 +3,21 @@ Deliberately vulnerable login app for a LOCAL brute-force + log-tampering lab.
 Weaknesses on purpose:
   - Weak passwords, no rate limiting, no lockout, no CAPTCHA
   - A post-login "network diagnostics" tool vulnerable to OS command injection
+Logs are HASH-CHAINED: each line's hash depends on its own content AND the
+previous line's hash, so deleting or editing any line breaks the chain from
+that point onward, while normal appends never do.
 This lets the lab demonstrate a realistic chain:
   brute-force login -> authenticated access -> command injection -> shell
-  access -> log tampering -> detection via hashing / centralized logging.
+  access -> log tampering -> detection via hash-chain verification and
+  centralized logging (Elasticsearch holds a copy the attacker can't reach).
 Run only on your own lab machine / VM. Never expose it to the real internet
 for longer than your lab session.
 """
-import logging
+import hashlib
 import os
 import subprocess
+import threading
+from datetime import datetime
 from flask import Flask, request, render_template_string, session, redirect, url_for
 
 app = Flask(__name__)
@@ -25,19 +31,72 @@ USERS = {
 }
 
 os.makedirs("logs", exist_ok=True)
-logger = logging.getLogger("auth")
-logger.setLevel(logging.INFO)
-handler = logging.FileHandler("logs/auth.log")
-handler.setFormatter(logging.Formatter("%(asctime)s %(message)s", "%Y-%m-%d %H:%M:%S"))
-logger.addHandler(handler)
 
-# Separate logger for the diagnostics tool, so you can see command-injection
-# attempts as their own event type too
-cmd_logger = logging.getLogger("cmd")
-cmd_logger.setLevel(logging.INFO)
-cmd_handler = logging.FileHandler("logs/auth.log")  # same file, same pipeline
-cmd_handler.setFormatter(logging.Formatter("%(asctime)s %(message)s", "%Y-%m-%d %H:%M:%S"))
-cmd_logger.addHandler(cmd_handler)
+LOG_PATH = "logs/auth.log"
+CHAIN_STATE_PATH = "logs/auth.log.chainstate"
+GENESIS_HASH = "0" * 64
+
+# A lock so concurrent requests can't race on reading/writing the chain state
+_chain_lock = threading.Lock()
+
+
+def _get_last_hash() -> str:
+    if os.path.exists(CHAIN_STATE_PATH):
+        with open(CHAIN_STATE_PATH) as f:
+            value = f.read().strip()
+            if value:
+                return value
+    return GENESIS_HASH
+
+
+def _chain_hash(content: str, prev_hash: str) -> str:
+    return hashlib.sha256((content + prev_hash).encode()).hexdigest()
+
+
+def log_chained_event(message: str) -> None:
+    """
+    Writes one log line whose stored hash = SHA256(line_content + previous_hash).
+    Thread-safe: appends are serialized so the chain never gets corrupted by
+    two requests writing at the same time.
+    """
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    line_content = f"{timestamp} {message}"
+
+    with _chain_lock:
+        prev_hash = _get_last_hash()
+        new_hash = _chain_hash(line_content, prev_hash)
+
+        with open(LOG_PATH, "a") as f:
+            f.write(f"{line_content} | chain_hash={new_hash}\n")
+
+        with open(CHAIN_STATE_PATH, "w") as f:
+            f.write(new_hash)
+
+
+def verify_chain(path: str = LOG_PATH):
+    """
+    Walks the whole log file recomputing the chain from the genesis hash.
+    Returns (is_valid, first_broken_line_number_or_None, total_lines).
+    """
+    prev_hash = GENESIS_HASH
+    total = 0
+    if not os.path.exists(path):
+        return True, None, 0
+
+    with open(path) as f:
+        for i, raw_line in enumerate(f, start=1):
+            total += 1
+            line = raw_line.rstrip("\n")
+            if " | chain_hash=" not in line:
+                return False, i, total
+            content, stored_hash = line.rsplit(" | chain_hash=", 1)
+            expected_hash = _chain_hash(content, prev_hash)
+            if expected_hash != stored_hash:
+                return False, i, total
+            prev_hash = stored_hash
+
+    return True, None, total
+
 
 BASE_CSS = """
 :root {
@@ -178,6 +237,11 @@ DASHBOARD = """
   padding: 16px; border-radius: 8px; font-family: "Courier New", monospace;
   font-size: 12.5px; white-space: pre-wrap; max-height: 260px; overflow-y: auto;
 }
+.integrity {
+  margin-top: 16px; padding: 14px 18px; border-radius: 8px; font-size: 13.5px;
+}
+.integrity.ok { background: #e8f8ee; color: var(--success); border-left: 4px solid var(--success); }
+.integrity.bad { background: #fdecea; color: var(--error); border-left: 4px solid var(--error); }
 </style>
 </head>
 <body>
@@ -230,6 +294,52 @@ DASHBOARD = """
 </html>
 """
 
+INTEGRITY_PAGE = """
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ENSIASD Portal - Log Integrity</title>
+<style>
+""" + BASE_CSS + """
+body { display: flex; align-items: flex-start; justify-content: center; padding-top: 40px; }
+.card {
+  background: #fff; width: 560px; max-width: 92vw;
+  padding: 32px 36px; border-radius: 16px; box-shadow: var(--card-shadow);
+}
+h1 { color: var(--navy); font-size: 20px; margin-bottom: 18px; }
+.row { display: flex; justify-content: space-between; padding: 8px 0; border-bottom: 1px solid #eef1f6; font-size: 14px; }
+.row span:first-child { color: #6b7a90; }
+.status { margin-top: 20px; padding: 14px 18px; border-radius: 8px; font-size: 14.5px; font-weight: 600; }
+.status.ok { background: #e8f8ee; color: var(--success); }
+.status.bad { background: #fdecea; color: var(--error); }
+.back { display: inline-block; margin-top: 20px; font-size: 13.5px; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>Log integrity check (hash-chain verification)</h1>
+  <div class="row"><span>Total lines in auth.log</span><span>{{ total }}</span></div>
+  <div class="row"><span>Chain status</span><span>{{ 'VALID' if valid else 'BROKEN' }}</span></div>
+  {% if not valid %}
+  <div class="row"><span>First broken line</span><span>{{ broken_line }}</span></div>
+  {% endif %}
+  <div class="status {{ 'ok' if valid else 'bad' }}">
+    {% if valid %}
+      No tampering detected. Every line's hash matches what the chain predicts.
+    {% else %}
+      TAMPERING DETECTED. The chain breaks at line {{ broken_line }}, meaning
+      the content at or before that point no longer matches what was
+      originally logged (lines were deleted, edited, or reordered).
+    {% endif %}
+  </div>
+  <a class="back" href="/dashboard">&larr; Back to dashboard</a>
+</div>
+</body>
+</html>
+"""
+
 
 def client_ip():
     return request.remote_addr or "unknown"
@@ -249,11 +359,11 @@ def login():
     ua = request.headers.get("User-Agent", "-").replace('"', "'")
 
     if USERS.get(user) == pwd:
-        logger.info(f'event=login_success user="{user}" src_ip={client_ip()} user_agent="{ua}"')
+        log_chained_event(f'event=login_success user="{user}" src_ip={client_ip()} user_agent="{ua}"')
         session["user"] = user
         return redirect(url_for("dashboard"))
 
-    logger.info(f'event=login_failed user="{user}" src_ip={client_ip()} user_agent="{ua}"')
+    log_chained_event(f'event=login_failed user="{user}" src_ip={client_ip()} user_agent="{ua}"')
     return render_template_string(LOGIN_PAGE, msg="Invalid credentials", error=True), 200
 
 
@@ -276,6 +386,8 @@ def diagnostics():
     Try e.g.: 8.8.8.8; cat /etc/passwd
               8.8.8.8 && whoami
               8.8.8.8 | id
+    Note: deleting lines from logs/auth.log through this vulnerability will
+    NOT let the attacker cleanly erase their tracks anymore, see /integrity.
     """
     user = session.get("user")
     if not user:
@@ -284,9 +396,8 @@ def diagnostics():
     host = request.form.get("host", "")
     ua = request.headers.get("User-Agent", "-").replace('"', "'")
 
-    # Deliberately unsafe: string-built shell command
     command = f"ping -c 2 {host}"
-    cmd_logger.info(
+    log_chained_event(
         f'event=diagnostics_run user="{user}" src_ip={client_ip()} '
         f'host="{host}" user_agent="{ua}"'
     )
@@ -302,6 +413,24 @@ def diagnostics():
     return render_template_string(DASHBOARD, user=user, host=host, output=output)
 
 
+@app.route("/integrity")
+def integrity():
+    """
+    The admin/defender view: walks the whole log file and recomputes the
+    hash chain from scratch. If anyone deleted or edited a line (e.g. via
+    the /diagnostics command injection), the chain breaks exactly at that
+    point, and this page says so.
+    """
+    user = session.get("user")
+    if not user:
+        return redirect(url_for("index"))
+
+    valid, broken_line, total = verify_chain()
+    return render_template_string(
+        INTEGRITY_PAGE, valid=valid, broken_line=broken_line, total=total
+    )
+
+
 @app.route("/logout")
 def logout():
     session.clear()
@@ -311,4 +440,5 @@ def logout():
 if __name__ == "__main__":
     print("Lab app running on http://0.0.0.0:5000")
     print("Accounts: admin / sunshine1  |  mahdi / password123  |  student / student2024")
+    print("Integrity check available at /integrity once logged in")
     app.run(host="0.0.0.0", port=5000, debug=False)
